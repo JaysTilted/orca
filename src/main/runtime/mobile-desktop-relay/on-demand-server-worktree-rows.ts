@@ -151,10 +151,7 @@ export class OnDemandServerWorktreeRows implements ServerWorktreeRows {
             // Bound the transport too, so the next poll cannot join an indefinitely hung call.
             timeoutMs: SERVER_FETCH_TIMEOUT_MS,
             expected: host.identity,
-            ...options,
-            // A phone's row poll or a row notice, never a person's call: it must not wake an
-            // idle-stopped WSL host, reset its status wake allowance, or count as its use (E9).
-            background: true
+            ...options
           }),
         SERVER_FETCH_TIMEOUT_MS
       )
