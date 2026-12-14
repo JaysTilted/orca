@@ -85,16 +85,14 @@ function toEntry(view: RelayedWslHostView): RelayedWslHostListEntry {
     selector: `--environment ${quoteCliCommandArgument(view.environmentId)}`,
     platform: 'linux',
     server: view.pairedName,
-    // Idle before relay: its machine lists a host it stopped idle as unrelayable (nothing answers
-    // until it wakes), yet it sleeps on purpose and a command that names it wakes it.
     state: view.needsUpdate
       ? 'needs-update'
       : view.stopped
         ? 'stopped'
-        : view.idle
-          ? 'idle'
-          : view.relay !== 'ready'
-            ? 'unavailable'
+        : view.relay !== 'ready'
+          ? 'unavailable'
+          : view.idle
+            ? 'idle'
             : 'ready'
   }
 }

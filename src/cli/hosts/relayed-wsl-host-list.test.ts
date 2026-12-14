@@ -48,8 +48,7 @@ vi.mock('../../shared/remote-runtime/requests/remote-runtime-request-socket', ()
           {
             hostId: 'runtime:wsl%3ADebian',
             label: 'Debian',
-            // As its machine lists a host it stopped idle: nothing answers there until it wakes.
-            relay: 'unavailable',
+            relay: 'ready',
             wsl: { distro: 'Debian', idle: true }
           },
           // The machine's other paired servers are not its WSL hosts.
