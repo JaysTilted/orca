@@ -39,16 +39,16 @@ export function BrowserDataImportCategoryList({
   cookiesDetail
 }: BrowserDataImportCategoryListProps): React.JSX.Element {
   const t = useTranslate()
+  const categories = cookiesOnlyRemote
+    ? BROWSER_IMPORT_CATEGORY_ORDER.filter((category) => category === 'cookies')
+    : BROWSER_IMPORT_CATEGORY_ORDER
 
   return (
-    <div className="rounded-xl border border-border/80 bg-card/60 divide-y divide-border/60">
-      {BROWSER_IMPORT_CATEGORY_ORDER.map((category) => {
+    <div className="space-y-0.5 rounded-xl border border-border/80 bg-card/60 p-1">
+      {categories.map((category) => {
         const chromiumOnly = category === 'passwords' || category === 'extensions'
-        const blockedByRemote = cookiesOnlyRemote && category !== 'cookies'
-        const blockedByBrowser = Boolean(
-          !blockedByRemote && hasSource && chromiumOnly && !supportsChromium
-        )
-        const disabled = importing || !hasSource || blockedByRemote || blockedByBrowser
+        const blockedByBrowser = Boolean(hasSource && chromiumOnly && !supportsChromium)
+        const disabled = importing || !hasSource || blockedByBrowser
         const checked = effectiveSelection[category]
         const switchId = `${idPrefix}-${category}`
         const isRunningRow = importing && activeCategories[category]
@@ -61,11 +61,7 @@ export function BrowserDataImportCategoryList({
                 <span className="block text-sm font-medium text-foreground">
                   {browserImportCategoryLabel(category, t)}
                 </span>
-                {blockedByRemote ? (
-                  <span className="block text-2xs text-muted-foreground">
-                    {t('browser.import.localProfilesOnly', 'Local profiles only')}
-                  </span>
-                ) : blockedByBrowser ? (
+                {blockedByBrowser ? (
                   <span className="block text-2xs text-muted-foreground">
                     {t('browser.import.chromiumOnly', 'Chromium browsers only')}
                   </span>
@@ -98,14 +94,14 @@ export function BrowserDataImportCategoryList({
         )
 
         const row = isRunningRow ? (
-          <div className="flex items-center justify-between gap-3 px-3.5 py-3 opacity-80">
+          <div className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2.5 opacity-80">
             {rowContent}
           </div>
         ) : (
           <label
             htmlFor={switchId}
             className={cn(
-              'flex items-center justify-between gap-3 px-3.5 py-3 transition-colors',
+              'flex items-center justify-between gap-3 rounded-lg px-2.5 py-2.5 transition-colors',
               disabled ? 'cursor-default opacity-60' : 'cursor-pointer hover:bg-accent/40'
             )}
           >
