@@ -11,7 +11,6 @@ import { CodexSharedSettingsNoticeCard } from '../../components/terminal-pane/pr
 import { NotificationCardStack } from '../../components/notifications/NotificationCardStack'
 import { StarNagCard } from '../../components/star-nag/StarNagCard'
 import { WorkspaceCleanupRunCard } from '../../components/workspace-cleanup/removal/run/WorkspaceCleanupRunCard'
-import { isWorkspaceSidebarVisible } from '../../components/app-rail/app-rail-layout'
 import { OverlayBoundary } from './app-root-surface-boundaries'
 import { useAppStore } from '../../store/index'
 
@@ -77,9 +76,7 @@ export function AppNotificationCards({
 }): JSX.Element {
   // Keep the lazy card chunk unloaded until a host has CLI update state.
   const cliCard = useAppStore(agentCliCardGate)
-  const suppressStandardCliToast = useAppStore(
-    (s) => s.statusBarVisible || isWorkspaceSidebarVisible(activeView, s.sidebarOpen, s.settings)
-  )
+  const suppressStandardCliToast = useAppStore((s) => s.statusBarVisible)
   const mountCliCard = cliCard !== null && (!suppressStandardCliToast || cliCard !== 'standard')
 
   return (
