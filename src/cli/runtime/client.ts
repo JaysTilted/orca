@@ -48,14 +48,12 @@ import {
   loadResolveRemoteConnection,
   loadWebSocketTransport
 } from './client-lazy-loaders'
-import { relayedWslRouteFor, type RelayedWslRoute } from './connection/relayed-wsl-route-id'
 
 export class RuntimeClient {
   readonly userDataPath: string
   private remote: Promise<PairedRuntimeConnection | null> | undefined
   private readonly resolveRemote: () => Promise<PairedRuntimeConnection | null>
   private readonly remoteSelected: boolean
-  private readonly relayed: RelayedWslRoute | null
   readonly environmentSelector: string | null
   private readonly originalArgs: readonly string[] | undefined
   private remoteCompat: Promise<RemoteRuntimeCompatGate> | null = null
@@ -78,11 +76,8 @@ export class RuntimeClient {
     this.environmentSelector = environmentSelector
     this.originalArgs = originalArgs ? [...originalArgs] : undefined
     this.remoteSelected = Boolean(remotePairingCode || environmentSelector)
-    // A relayed WSL host is dialed through its paired machine; environmentSelector keeps its own id.
-    this.relayed = relayedWslRouteFor(environmentSelector)
-    const pairedSelector = this.relayed?.pairedEnvironmentId ?? environmentSelector
     this.resolveRemote = async () =>
-      (await loadResolveRemoteConnection())(userDataPath, remotePairingCode, pairedSelector)
+      (await loadResolveRemoteConnection())(userDataPath, remotePairingCode, environmentSelector)
     this.runtimeSourceFence = createRuntimeSourceFence(process.env, userDataPath, requestTimeoutMs)
     this.restartWait = new RuntimeRestartWait(userDataPath)
   }
@@ -90,14 +85,7 @@ export class RuntimeClient {
   private getRemoteCompat(): Promise<RemoteRuntimeCompatGate> {
     if (!this.remoteCompat) {
       const loading = loadRemoteRuntimeCompatGate()
-        .then(
-          (CompatGate) =>
-            new CompatGate(
-              this.userDataPath,
-              this.relayed?.pairedEnvironmentId ?? this.environmentSelector,
-              this.relayed
-            )
-        )
+        .then((CompatGate) => new CompatGate(this.userDataPath, this.environmentSelector))
         .catch((error: unknown) => {
           if (this.remoteCompat === loading) {
             this.remoteCompat = null
@@ -184,8 +172,7 @@ export class RuntimeClient {
           timeoutMs: effectiveTimeoutMs,
           signal: options?.signal,
           envelope,
-          requestSelection: options?.requestSelection,
-          relayedStatusProbe: options?.relayedStatusProbe === true
+          requestSelection: options?.requestSelection
         })
       } catch (error) {
         throw recover(error, null)
@@ -193,8 +180,7 @@ export class RuntimeClient {
       if (response.ok === false) {
         throw recover(new RuntimeRpcFailureError(response), null)
       }
-      // A relayed reply names the WSL host's runtime; the gate records its machine's own.
-      if (this.environmentSelector && !this.relayed) {
+      if (this.environmentSelector) {
         recordRuntimeEnvironmentUsage(this.userDataPath, this.environmentSelector, {
           runtimeId: response._meta.runtimeId
         })
@@ -219,15 +205,9 @@ export class RuntimeClient {
     return response
   }
 
-  /** `probe`: `orca status`/`orca open` only read a relayed WSL host's status, never waking it;
-   *  every other command's status read is a person's and wakes an idle host. */
-  async getCliStatus(options?: { probe?: true }): Promise<RuntimeRpcSuccess<CliStatusResult>> {
+  async getCliStatus(): Promise<RuntimeRpcSuccess<CliStatusResult>> {
     if (this.remoteSelected) {
-      const response = await this.call<RuntimeStatus>(
-        'status.get',
-        undefined,
-        options?.probe ? { relayedStatusProbe: true } : undefined
-      )
+      const response = await this.call<RuntimeStatus>('status.get')
       ;(await this.getRemoteCompat()).noteVerifiedStatus(response.result)
       const graphState = response.result.graphStatus
       return {
@@ -305,7 +285,7 @@ export class RuntimeClient {
 
   async openOrca(timeoutMs = 15_000): Promise<RuntimeRpcSuccess<CliStatusResult>> {
     if (this.remoteSelected) {
-      return this.getCliStatus({ probe: true })
+      return this.getCliStatus()
     }
     reenterPackagedElectron()
     return (await loadOpenLocalOrca())(
