@@ -352,6 +352,8 @@ export function createRemoteRuntimePtyTransport(
     deliver: (update: WebSessionTerminalHandleUpdate) => void
     recording: boolean
     missed: WebSessionTerminalHandleUpdate | null
+    // Why its own bit: a later ready frame replaces the recorded pending one, yet pending-then-ready is new evidence.
+    sawPendingHandle: boolean
   } | null = null
   let attachGeneration = 0
   let subscriptionGeneration = 0
@@ -2793,6 +2795,7 @@ export function createRemoteRuntimePtyTransport(
     const waiter: NonNullable<typeof publishedHandleWaiter> = {
       recording: false,
       missed: null,
+      sawPendingHandle: false,
       deliver: (update) => {
         if (destroyed || !connected || handle !== previousHandle) {
           clearPublishedHandleWait()
@@ -2800,6 +2803,7 @@ export function createRemoteRuntimePtyTransport(
         }
         if (waiter.recording) {
           waiter.missed = update
+          waiter.sawPendingHandle ||= update.surfacePresent && !update.terminalHandle
           return
         }
         waiter.missed = null
@@ -3028,6 +3032,8 @@ export function createRemoteRuntimePtyTransport(
     const waiter = publishedHandleWaiter
     if (waiter?.recording) {
       waiter.recording = false
+      noConnectedPtyParkedSurface.sawPendingHandle ||= waiter.sawPendingHandle
+      waiter.sawPendingHandle = false
       // Why a microtask: this park can run inside a recovery transition, and the publish may start a new one.
       queueMicrotask(() => {
         const missed = waiter.missed

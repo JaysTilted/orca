@@ -194,6 +194,30 @@ describe('a pane whose host terminal has no PTY parks instead of retrying', () =
       expect(recoveryState(pane)).toMatchObject({ phase: 'connected' })
     })
 
+    it('follows pending then ready published while the refusal that parks it was in flight', async () => {
+      const pane = await openPane()
+      fake.host.pty = false
+      fake.host.holdRefusals = true
+      subscriptionCallbacks?.onClose?.()
+      await settle()
+      fake.refuseHeld()
+      await settle(1_000)
+      expect(fake.subscribes().length).toBe(3)
+      expect(recoveryState(pane)).not.toHaveProperty('waitReason')
+
+      fake.host.surface = 'pending'
+      await fake.publish()
+      fake.host.surface = 'ready'
+      fake.host.pty = true
+      await fake.publish()
+      expect(fake.subscribes().at(-1)).toBe('terminal-1')
+      fake.refuseHeld()
+      await settle()
+
+      expect(fake.subscribes().length).toBe(4)
+      expect(recoveryState(pane)).toMatchObject({ phase: 'connected' })
+    })
+
     it('keeps the park and arms no retry when a late input RPC also finds no PTY', async () => {
       const pane = await openPane()
       const failSend = await sendThatFailsLater(pane)
