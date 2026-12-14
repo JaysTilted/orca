@@ -28,6 +28,8 @@ type NoPtyHost = {
   userActivationWakes: boolean
   /** Refusals wait for refuseHeld() instead of arriving at once. */
   holdRefusals: boolean
+  /** Activation answers wait for releaseActivations() instead of arriving at once. */
+  holdActivations: boolean
   /** Every activate and list call fails with this message: liveness unknown. */
   failInventory: string | null
   /** Answers terminal.send calls (the one-shot input RPC). */
@@ -56,11 +58,13 @@ export function installNoPtyHost(
     incarnationId: 'inc-1',
     userActivationWakes: false,
     holdRefusals: false,
+    holdActivations: false,
     failInventory: null,
     answerSend: null
   }
   const activations: string[] = []
   const heldRefusals: number[] = []
+  const heldActivations: (() => void)[] = []
   let version = 1
 
   function paneTab(): RuntimeMobileSessionClientTab {
@@ -128,6 +132,9 @@ export function installNoPtyHost(
           host.pty = true
           host.surface = 'ready'
         }
+        if (host.holdActivations) {
+          await new Promise<void>((resolve) => heldActivations.push(resolve))
+        }
         return { ok: true, result: snapshot() }
       }
       if (request.method === 'session.tabs.list') {
@@ -162,15 +169,9 @@ export function installNoPtyHost(
     })
   })
 
-  /** RPCs and subscribes the pane has sent the host so far: the work a parked pane must not do. */
+  /** Every RPC and Subscribe the pane has sent the host so far: the work a parked pane must not do. */
   function workSent(): number {
-    const rpcs = mocks.runtimeCall.mock.calls.filter(([request]) =>
-      ['session.tabs.activate', 'session.tabs.list'].includes(request.method)
-    ).length
-    const subscribes = mocks.subscriptionSendBinary.mock.calls.filter(
-      ([bytes]) => decodeTerminalStreamFrame(bytes)?.opcode === TerminalStreamOpcode.Subscribe
-    ).length
-    return rpcs + subscribes
+    return mocks.runtimeCall.mock.calls.length + subscribes().length
   }
 
   /** Every byte of typing the pane has put on the wire, by stream frame or input RPC. */
@@ -204,13 +205,29 @@ export function installNoPtyHost(
     await settle()
   }
 
+  function releaseActivations(): void {
+    for (const release of heldActivations.splice(0)) {
+      release()
+    }
+  }
+
   function refuseHeld(): void {
     for (const streamId of heldRefusals.splice(0)) {
       refuse(streamId)
     }
   }
 
-  return { host, activations, snapshot, publish, refuseHeld, workSent, subscribes, inputSent }
+  return {
+    host,
+    activations,
+    snapshot,
+    publish,
+    refuseHeld,
+    releaseActivations,
+    workSent,
+    subscribes,
+    inputSent
+  }
 }
 
 export async function settle(ms = 0): Promise<void> {

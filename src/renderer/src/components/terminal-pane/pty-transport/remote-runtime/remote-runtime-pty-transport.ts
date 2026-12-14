@@ -2835,13 +2835,17 @@ export function createRemoteRuntimePtyTransport(
           if (getCurrentMultiplexedStream(previousHandle)) {
             return
           }
-          if (!autoRecoveryWindowSpent) {
+          // Why the second test: a Reconnect check from a latched park is already attaching; a direct probe would send a second Subscribe.
+          if (!autoRecoveryWindowSpent || (noPtyRetryAttempt && resubscribeEpoch !== null)) {
             // Why: a published surface is the evidence a parked wait (not a scheduled backoff) is waiting for, unless it needs a replacement handle.
-            if (
+            const fired =
               recovery.currentPhase === 'recovering' &&
-              getRecoveryReplacementPolicy(previousHandle) !== 'require-replacement'
-            ) {
+              getRecoveryReplacementPolicy(previousHandle) !== 'require-replacement' &&
               recovery.retryNow()
+            if (!fired) {
+              // Why: nothing is parked to fire yet. If the host lookup in flight then parks on older
+              // inventory, the park must still see this publish.
+              waiter.missed = update
             }
             return
           }
@@ -2896,6 +2900,8 @@ export function createRemoteRuntimePtyTransport(
     }
     if (publishedHandleWaiter) {
       publishedHandleWaiter.recording = true
+      publishedHandleWaiter.missed = null
+      publishedHandleWaiter.sawPendingHandle = false
     }
     // Why: a recording waiter hands nothing to snapshots, so it must not block a stale handle's resubscribe.
     publishedHandleWaitEpoch = null
@@ -3030,8 +3036,9 @@ export function createRemoteRuntimePtyTransport(
       noPtyRefusal.count = Math.max(noPtyRefusal.count, 2)
     }
     const waiter = publishedHandleWaiter
-    if (waiter?.recording) {
+    if (waiter && (waiter.recording || waiter.missed)) {
       waiter.recording = false
+      publishedHandleWaitEpoch = null
       noConnectedPtyParkedSurface.sawPendingHandle ||= waiter.sawPendingHandle
       waiter.sawPendingHandle = false
       // Why a microtask: this park can run inside a recovery transition, and the publish may start a new one.
@@ -3193,6 +3200,7 @@ export function createRemoteRuntimePtyTransport(
       const hostTabId = toHostSessionTabId(tabId)
       const wait: ResubscribeWait = { intent: activationIntent, affirmedPending: false }
       resubscribeWokeForUse = false
+      const previousIncarnationId = authoritativePtyIncarnationId
       let nextHandle = await waitForResubscribeHostSessionHandle(
         hostTabId,
         previousHandle,
@@ -3282,6 +3290,14 @@ export function createRemoteRuntimePtyTransport(
       }
       if (nextHandle !== previousHandle) {
         rebindRemoteTerminalHandle(nextHandle, null, remotePtyId, wokeForUse)
+      } else if (
+        remotePtyId &&
+        previousIncarnationId &&
+        authoritativePtyIncarnationId &&
+        previousIncarnationId !== authoritativePtyIncarnationId
+      ) {
+        // Why: the lookup adopted a new process behind the same handle, and the pane session must expect it too.
+        onPtyRebind?.(remotePtyId, remotePtyId, authoritativePtyIncarnationId)
       }
 
       clearUserWake()
