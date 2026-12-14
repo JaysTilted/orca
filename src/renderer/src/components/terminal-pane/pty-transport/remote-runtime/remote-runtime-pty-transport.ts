@@ -134,7 +134,10 @@ import {
   toWebTerminalSurfaceTabId
 } from '../../../../../../shared/workspace-layout/terminal-surface-id'
 import { listRemoteRuntimeSessionTabsAfterCurrentInFlight } from '@/runtime/web-session-tabs-sync/inventory/remote-runtime-session-tabs-inflight'
-import { subscribeAcceptedWebSessionTerminalHandle } from '@/runtime/web-session-tabs-sync/terminal-handles/web-session-terminal-handle-events'
+import {
+  subscribeAcceptedWebSessionTerminalHandle,
+  type WebSessionTerminalHandleUpdate
+} from '@/runtime/web-session-tabs-sync/terminal-handles/web-session-terminal-handle-events'
 import { hostSnapshotAffirmsWorktreeContents } from '../../../../../../shared/remote-runtime/session-graph/host-session-snapshot-authority'
 import { runRemoteAgentSessionLaunch } from '@/runtime/hosted-terminals/creation/agent-launch/remote-agent-session-launch'
 import { useAppStore } from '@/store/index'
@@ -343,8 +346,13 @@ export function createRemoteRuntimePtyTransport(
   let noPtyRetryAttempt = false
   // Set only synchronously around retryRecovery() firing the park.
   let noPtyRetryIntent: TabActivationIntent = 'automatic'
-  // Why: the post-deadline probe skips the host wait that refreshes the incarnation.
-  let probedNoPtyIncarnationId: string | null = null
+  // Why: the publish feed has no replay. While an attach after a refusal is in flight the waiter only
+  // records the latest publish, so the park a second refusal opens still sees it.
+  let publishedHandleWaiter: {
+    deliver: (update: WebSessionTerminalHandleUpdate) => void
+    recording: boolean
+    missed: WebSessionTerminalHandleUpdate | null
+  } | null = null
   let attachGeneration = 0
   let subscriptionGeneration = 0
   // A terminal this pane just created has no history, so an empty first image there is not a gap.
@@ -2557,6 +2565,7 @@ export function createRemoteRuntimePtyTransport(
   function clearPublishedHandleWait(): void {
     stopWaitingForPublishedHandle?.()
     stopWaitingForPublishedHandle = null
+    publishedHandleWaiter = null
     publishedHandleWaitEpoch = null
     stopWatchingHostRebind?.()
     stopWatchingHostRebind = null
@@ -2781,18 +2790,19 @@ export function createRemoteRuntimePtyTransport(
       return
     }
     clearPublishedHandleWait()
-    stopWaitingForPublishedHandle = subscribeAcceptedWebSessionTerminalHandle(
-      {
-        environmentId: currentRuntimeEnvironmentId,
-        worktreeId,
-        hostTabId,
-        leafId
-      },
-      (update) => {
+    const waiter: NonNullable<typeof publishedHandleWaiter> = {
+      recording: false,
+      missed: null,
+      deliver: (update) => {
         if (destroyed || !connected || handle !== previousHandle) {
           clearPublishedHandleWait()
           return
         }
+        if (waiter.recording) {
+          waiter.missed = update
+          return
+        }
+        waiter.missed = null
         if (!update.surfacePresent) {
           // Unpublished surfaces may reflect runtime restart; inventory absence alone cannot prove process exit.
           retireRemoteTerminalId(-1)
@@ -2832,10 +2842,14 @@ export function createRemoteRuntimePtyTransport(
             return
           }
           // After deadline, renewed surface publication permits one fenced-handle reattach per spent window, not one per snapshot.
-          beginNoPtyProbe(update.incarnationId ?? null)
+          const probesPark = beginNoPtyProbe(update.incarnationId ?? null)
           autoRecoveryWindowSpent = false
           const reattachEpoch = recovery.begin()
-          clearPublishedHandleWait()
+          if (probesPark) {
+            recordPublishesThroughNoPtyAttempt(hostTabId, previousHandle)
+          } else {
+            clearPublishedHandleWait()
+          }
           const reusedPtyId = remotePtyId
           void subscribeToHandle(reattachEpoch, true).catch((error) => {
             if (!recoverAfterSubscribeFailure(error, previousHandle, reusedPtyId)) {
@@ -2858,7 +2872,35 @@ export function createRemoteRuntimePtyTransport(
           }
         })
       }
+    }
+    publishedHandleWaiter = waiter
+    stopWaitingForPublishedHandle = subscribeAcceptedWebSessionTerminalHandle(
+      {
+        environmentId: currentRuntimeEnvironmentId,
+        worktreeId,
+        hostTabId,
+        leafId
+      },
+      waiter.deliver
     )
+  }
+
+  // Keeps the registered waiter: re-subscribing would drop a publish already queued for delivery.
+  function recordPublishesThroughNoPtyAttempt(hostTabId: string, attemptHandle: string): void {
+    if (!publishedHandleWaiter) {
+      waitForPublishedHostSessionHandle(hostTabId, attemptHandle)
+    }
+    if (publishedHandleWaiter) {
+      publishedHandleWaiter.recording = true
+    }
+    // Why: a recording waiter hands nothing to snapshots, so it must not block a stale handle's resubscribe.
+    publishedHandleWaitEpoch = null
+  }
+
+  function stopRecordingPublishes(): void {
+    if (publishedHandleWaiter?.recording) {
+      clearPublishedHandleWait()
+    }
   }
 
   function refusedNoPty(targetHandle: string): boolean {
@@ -2878,7 +2920,7 @@ export function createRemoteRuntimePtyTransport(
     noConnectedPtyParkedSurface = null
     noPtyRetry = null
     noPtyRetryAttempt = false
-    probedNoPtyIncarnationId = null
+    stopRecordingPublishes()
   }
 
   // Why: another failure now owns the pane. Our retry may stay pending as generic revivable work, but it
@@ -2887,18 +2929,32 @@ export function createRemoteRuntimePtyTransport(
     if (noPtyParkActive()) {
       clearPublishedHandleWait()
     }
+    stopRecordingPublishes()
     noConnectedPtyParkedSurface = null
   }
 
-  // Why: the post-deadline probe subscribes without a host wait; mark it as a check and remember what it probed.
-  function beginNoPtyProbe(probedIncarnationId: string | null): void {
-    if (!noPtyParkActive()) {
-      return
+  // Why: the post-deadline probe subscribes without the host wait that refreshes the incarnation. A new
+  // process behind the same handle must take over the pane's identity first, or the attach would release
+  // typing held for the old process into it. True when the probe checks a park.
+  function beginNoPtyProbe(publishedIncarnationId: string | null): boolean {
+    const parked = noPtyParkActive()
+    const refusal = noPtyRefusal
+    if (
+      handle &&
+      publishedIncarnationId &&
+      publishedIncarnationId !== authoritativePtyIncarnationId
+    ) {
+      rebindRemoteTerminalHandle(handle, publishedIncarnationId)
     }
+    if (!parked) {
+      return false
+    }
+    // Why restored: the rebind cleared the park, but the next refusal must still re-park at once.
+    noPtyRefusal = refusal
     noConnectedPtyParkedSurface = null
     noPtyRetry = null
     noPtyRetryAttempt = true
-    probedNoPtyIncarnationId = probedIncarnationId
+    return true
   }
 
   // Parks with no timer until the host publishes new evidence or an explicit trigger fires; false means the caller falls back.
@@ -2953,7 +3009,7 @@ export function createRemoteRuntimePtyTransport(
     noPtyRetry = retry
     noConnectedPtyParkedSurface = {
       handle: refusedHandle,
-      incarnationId: probedNoPtyIncarnationId ?? authoritativePtyIncarnationId,
+      incarnationId: authoritativePtyIncarnationId,
       sawPendingHandle
     }
     // Why no begin() when latched: after the cutoff only an outside trigger may open a window.
@@ -2966,11 +3022,23 @@ export function createRemoteRuntimePtyTransport(
       noPtyRetry = rollback.retry
       return false
     }
-    probedNoPtyIncarnationId = null
     if (noPtyRefusal) {
       noPtyRefusal.count = Math.max(noPtyRefusal.count, 2)
     }
-    waitForPublishedHostSessionHandle(toHostSessionTabId(tabId), refusedHandle)
+    const waiter = publishedHandleWaiter
+    if (waiter?.recording) {
+      waiter.recording = false
+      // Why a microtask: this park can run inside a recovery transition, and the publish may start a new one.
+      queueMicrotask(() => {
+        const missed = waiter.missed
+        waiter.missed = null
+        if (missed && publishedHandleWaiter === waiter) {
+          waiter.deliver(missed)
+        }
+      })
+    } else {
+      waitForPublishedHostSessionHandle(toHostSessionTabId(tabId), refusedHandle)
+    }
     // Why: parking after the deadline does not notify.
     if (latched) {
       emitRecoveryState()
@@ -3119,8 +3187,6 @@ export function createRemoteRuntimePtyTransport(
       const hostTabId = toHostSessionTabId(tabId)
       const wait: ResubscribeWait = { intent: activationIntent, affirmedPending: false }
       resubscribeWokeForUse = false
-      // Why: this wait refreshes the authoritative incarnation, which is newer than a probe's.
-      probedNoPtyIncarnationId = null
       let nextHandle = await waitForResubscribeHostSessionHandle(
         hostTabId,
         previousHandle,
@@ -3214,7 +3280,11 @@ export function createRemoteRuntimePtyTransport(
 
       clearUserWake()
 
-      clearPublishedHandleWait()
+      if (refusedNoPty(nextHandle)) {
+        recordPublishesThroughNoPtyAttempt(hostTabId, nextHandle)
+      } else {
+        clearPublishedHandleWait()
+      }
       await subscribeToHandle(
         recoveryEpoch,
         nextHandle === previousHandle && effectivePolicy === 'prefer-replacement'
@@ -3358,7 +3428,8 @@ export function createRemoteRuntimePtyTransport(
         if (
           !retryScheduled &&
           recovery.isCurrent(recoveryEpoch) &&
-          !stopWaitingForPublishedHandle &&
+          // A recording waiter is not a wait: nothing acts on what it hears until a park.
+          (!stopWaitingForPublishedHandle || publishedHandleWaiter?.recording) &&
           pendingHandle &&
           pendingHandle === handle &&
           !getCurrentMultiplexedStream(pendingHandle)

@@ -36,8 +36,8 @@ let fake: ReturnType<typeof installNoPtyHost>
 
 type Pane = { transport: PtyTransport; states: PtyTransportRecoveryState[] }
 
-async function openPane(): Promise<Pane> {
-  const pane = await openMirroredPane()
+async function openPane(onPtyRebind?: Parameters<typeof openMirroredPane>[0]): Promise<Pane> {
+  const pane = await openMirroredPane(onPtyRebind)
   onTestFinished(() => pane.transport.destroy?.())
   vi.useFakeTimers()
   onTestFinished(() => {
@@ -169,6 +169,29 @@ describe('a pane whose host terminal has no PTY parks instead of retrying', () =
       expect(pane.states[seen]).not.toHaveProperty('waitReason')
       expect(fake.subscribes().at(-1)).toBe('terminal-2')
       expect(await retryAll()).toBe(0)
+    })
+
+    it('follows a replacement published while the refusal that parks it was in flight', async () => {
+      const pane = await openPane()
+      fake.host.pty = false
+      fake.host.holdRefusals = true
+      subscriptionCallbacks?.onClose?.()
+      await settle()
+      fake.refuseHeld()
+      await settle(1_000)
+      expect(fake.subscribes().length).toBe(3)
+      expect(recoveryState(pane)).not.toHaveProperty('waitReason')
+
+      // The second attach is at the host when it publishes the replacement; its refusal lands after.
+      fake.host.handle = 'terminal-2'
+      fake.host.pty = true
+      await fake.publish()
+      expect(fake.subscribes().at(-1)).toBe('terminal-1')
+      fake.refuseHeld()
+      await settle()
+
+      expect(fake.subscribes().at(-1)).toBe('terminal-2')
+      expect(recoveryState(pane)).toMatchObject({ phase: 'connected' })
     })
 
     it('keeps the park and arms no retry when a late input RPC also finds no PTY', async () => {
@@ -375,6 +398,31 @@ describe('a pane whose host terminal has no PTY parks instead of retrying', () =
       const work = fake.workSent()
       await fake.publish()
       expect(fake.workSent()).toBe(work)
+    })
+
+    it('a probe that finds a new process drops typing held for the old one and reports the new identity', async () => {
+      const rebinds: unknown[][] = []
+      const pane = await openPane((...rebind) => rebinds.push(rebind))
+      await park(pane)
+      pane.transport.sendInput('typed-for-old-process', 'driving')
+      await settle()
+      await latch(pane)
+      expect(fake.inputSent()).not.toContain('typed-for-old-process')
+
+      fake.host.incarnationId = 'inc-2'
+      fake.host.pty = true
+      await fake.publish()
+      expect(recoveryState(pane)).toMatchObject({ phase: 'connected' })
+      expect(rebinds.at(-1)).toEqual([
+        pane.transport.getPtyId(),
+        pane.transport.getPtyId(),
+        'inc-2'
+      ])
+
+      pane.transport.sendInput('typed-for-new-process', 'driving')
+      await settle(1_000)
+      expect(fake.inputSent()).toContain('typed-for-new-process')
+      expect(fake.inputSent()).not.toContain('typed-for-old-process')
     })
 
     it('keeps a check cut off by the deadline parked, and finishes it once on the next publish', async () => {

@@ -28,15 +28,37 @@ function sessionKey(environmentId: string, worktreeId: string): string {
   return `${environmentId}\u0000${worktreeId}`
 }
 
+// Why once per snapshot: many panes of one worktree can wait at once, and each scanning every tab is O(panes × tabs).
+function indexTerminalSurfacesByHostTab(
+  snapshot: RuntimeMobileSessionTabsResult
+): Map<string, RuntimeMobileSessionTerminalClientTab[]> {
+  const surfacesByHostTab = new Map<string, RuntimeMobileSessionTerminalClientTab[]>()
+  const add = (hostTabId: string, tab: RuntimeMobileSessionTerminalClientTab): void => {
+    const surfaces = surfacesByHostTab.get(hostTabId)
+    if (surfaces) {
+      surfaces.push(tab)
+    } else {
+      surfacesByHostTab.set(hostTabId, [tab])
+    }
+  }
+  for (const tab of snapshot.tabs) {
+    if (tab.type !== 'terminal') {
+      continue
+    }
+    add(tab.id, tab)
+    if (tab.parentTabId && tab.parentTabId !== tab.id) {
+      add(tab.parentTabId, tab)
+    }
+  }
+  return surfacesByHostTab
+}
+
 function resolveSubscriberUpdate(
-  snapshot: RuntimeMobileSessionTabsResult,
+  surfacesByHostTab: Map<string, RuntimeMobileSessionTerminalClientTab[]>,
   subscriber: TerminalHandleSubscriber
 ): WebSessionTerminalHandleUpdate {
-  const surfaces = snapshot.tabs.filter(
-    (tab): tab is RuntimeMobileSessionTerminalClientTab =>
-      tab.type === 'terminal' &&
-      (tab.parentTabId === subscriber.hostTabId || tab.id === subscriber.hostTabId) &&
-      (!subscriber.leafId || tab.leafId === subscriber.leafId)
+  const surfaces = (surfacesByHostTab.get(subscriber.hostTabId) ?? []).filter(
+    (tab) => !subscriber.leafId || tab.leafId === subscriber.leafId
   )
   if (surfaces.length === 0) {
     return { surfacePresent: false, terminalHandle: null }
@@ -105,9 +127,13 @@ export function queueAcceptedWebSessionTerminalSnapshot(
     }
     pendingSnapshotBySession.delete(key)
     const currentSubscribers = subscribersBySession.get(key)
+    if (!currentSubscribers) {
+      return
+    }
+    const surfacesByHostTab = indexTerminalSurfacesByHostTab(pendingSnapshot.snapshot)
     for (const subscriber of pendingSnapshot.eligibleSubscribers) {
-      if (currentSubscribers?.has(subscriber)) {
-        subscriber.listener(resolveSubscriberUpdate(pendingSnapshot.snapshot, subscriber))
+      if (currentSubscribers.has(subscriber)) {
+        subscriber.listener(resolveSubscriberUpdate(surfacesByHostTab, subscriber))
       }
     }
   })

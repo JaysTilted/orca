@@ -173,6 +173,20 @@ export function installNoPtyHost(
     return rpcs + subscribes
   }
 
+  /** Every byte of typing the pane has put on the wire, by stream frame or input RPC. */
+  function inputSent(): string {
+    const frames = mocks.subscriptionSendBinary.mock.calls.flatMap(([bytes]) => {
+      const frame = decodeTerminalStreamFrame(bytes)
+      return frame?.opcode === TerminalStreamOpcode.Input
+        ? [new TextDecoder().decode(frame.payload)]
+        : []
+    })
+    const rpcs = mocks.runtimeCall.mock.calls.flatMap(([request]) =>
+      request.method === 'terminal.send' ? [JSON.stringify(request.params)] : []
+    )
+    return [...frames, ...rpcs].join('\n')
+  }
+
   function subscribes(): string[] {
     return mocks.subscriptionSendBinary.mock.calls.flatMap(([bytes]) => {
       const frame = decodeTerminalStreamFrame(bytes)
@@ -196,7 +210,7 @@ export function installNoPtyHost(
     }
   }
 
-  return { host, activations, snapshot, publish, refuseHeld, workSent, subscribes }
+  return { host, activations, snapshot, publish, refuseHeld, workSent, subscribes, inputSent }
 }
 
 export async function settle(ms = 0): Promise<void> {
@@ -212,7 +226,9 @@ export async function warmTransportImport(): Promise<void> {
 }
 
 /** Opens the mirrored pane on terminal-1 and records every recovery state it emits. */
-export async function openMirroredPane(): Promise<{
+export async function openMirroredPane(
+  onPtyRebind?: (ptyId: string, replacedPtyId: string, incarnationId?: string | null) => void
+): Promise<{
   transport: PtyTransport
   states: PtyTransportRecoveryState[]
 }> {
@@ -221,7 +237,8 @@ export async function openMirroredPane(): Promise<{
   const transport = createRemoteRuntimePtyTransport('env-1', {
     worktreeId: 'wt-1',
     tabId: 'web-terminal-host-tab-1',
-    leafId: 'pane:1'
+    leafId: 'pane:1',
+    onPtyRebind
   })
   const states: PtyTransportRecoveryState[] = []
   transport.attach({
